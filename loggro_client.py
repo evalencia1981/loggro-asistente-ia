@@ -237,6 +237,58 @@ class LoggroClient:
             if not filas or len(todas) >= total:
                 return todas
 
+    # -- abono/pago de créditos de clientes -----------------------------------
+    # CONFIRMADO (2026-12-30) leyendo el JS público de restobar.loggro.com
+    # (clientCreditsController.js + invoiceService.js + cashBoxService.js +
+    # paymentMethodService.js): es exactamente lo que hace la pantalla de
+    # Cartera de Loggro al abonar una factura.
+    def get_payment_methods(self) -> list[dict]:
+        """GET /paymentMethods -> medios de pago [{_id, name, isActive}]."""
+        data = self._get("/paymentMethods")
+        return data.get("data", data) if isinstance(data, dict) else data
+
+    def get_current_cashbox(self) -> dict | None:
+        """GET /cashBoxes/current -> caja abierta ahora mismo, o None si no hay ninguna.
+
+        Sin caja abierta, Loggro no deja registrar pagos de crédito (misma regla
+        que exige su propia pantalla de Cartera): hay que abrir una caja en el POS.
+        """
+        filas = self._get("/cashBoxes/current")
+        if not filas:
+            return None
+        fila = filas[0] if isinstance(filas, list) else filas
+        if not fila or fila.get("isClosed"):
+            return None
+        return fila
+
+    def pay_credit_invoice(self, invoice_id: str, payment_method_id: str, cashbox_id: str,
+                           payment_type: str = "partial", payment_value: float | None = None) -> dict:
+        """POST {URL_SERVERLESS}credits/payment/onlyone -> abona o salda una factura a crédito.
+
+        'payment_value' es obligatorio si payment_type='partial'; con 'total' Loggro
+        calcula el saldo pendiente él solo (no hace falta mandar el valor).
+        """
+        if not self.token:
+            self.login()
+        payload: dict[str, Any] = {
+            "invoiceId": invoice_id,
+            "paymentType": payment_type,
+            "paymentMethodId": payment_method_id,
+            "currentCashBoxId": cashbox_id,
+        }
+        if payment_type == "partial":
+            if not payment_value:
+                raise ValueError("payment_value es obligatorio para un abono parcial.")
+            payload["paymentValue"] = payment_value
+
+        r = self.s.post(f"{URL_SERVERLESS}credits/payment/onlyone", json=payload, timeout=self.timeout)
+        if r.status_code == 401:
+            self.login()
+            r = self.s.post(f"{URL_SERVERLESS}credits/payment/onlyone", json=payload, timeout=self.timeout)
+        if not r.ok:
+            raise RuntimeError(f"{r.status_code} abonando factura {invoice_id}: {r.text[:500]}")
+        return r.json()
+
     # -- existencias y kardex -------------------------------------------------
     # CONFIRMADO contra Virus pub (2026-10-23) leyendo la web de Loggro
     # (ingredientService.js + inventoryHistoryService.js):

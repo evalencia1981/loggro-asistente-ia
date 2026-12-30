@@ -85,6 +85,44 @@ const FILTROS: { id: Filtro; etiqueta: string }[] = [
   { id: "error", etiqueta: "Costo erróneo" },
 ];
 
+type Columna = "producto" | "categoria" | "precio" | "costo" | "utilidad" | "margen" | "notas";
+type Orden = { col: Columna; asc: boolean };
+
+const COLUMNAS: { id: Columna; titulo: string; num?: boolean }[] = [
+  { id: "producto", titulo: "Producto" },
+  { id: "categoria", titulo: "Categoría" },
+  { id: "precio", titulo: "Precio", num: true },
+  { id: "costo", titulo: "Costo", num: true },
+  { id: "utilidad", titulo: "Utilidad", num: true },
+  { id: "margen", titulo: "Margen", num: true },
+  { id: "notas", titulo: "Notas" },
+];
+
+const GRAVEDAD = { error: 0, revisar: 1, ok: 2 } as const;
+const texto = new Intl.Collator("es", { sensitivity: "base", numeric: true });
+
+/**
+ * Compara dos filas por la columna elegida. Los vacíos (sin costo, sin margen)
+ * van siempre al final, en los dos sentidos: si no, ordenar de menor a mayor
+ * margen llenaría la primera pantalla de productos sin dato.
+ * Notas ordena por gravedad (costo erróneo, para revisar, bien).
+ */
+function comparar(a: ProductoPrecio, b: ProductoPrecio, { col, asc }: Orden): number {
+  const dir = asc ? 1 : -1;
+  let r = 0;
+  if (col === "producto") r = dir * texto.compare(a.producto, b.producto);
+  else if (col === "categoria")
+    r = dir * texto.compare(a.categoria, b.categoria) || texto.compare(a.producto, b.producto);
+  else if (col === "notas")
+    r = dir * (GRAVEDAD[a.estado] - GRAVEDAD[b.estado]) || texto.compare(a.notas, b.notas);
+  else {
+    const x = a[col], y = b[col];
+    if (x == null || y == null) r = x == null ? (y == null ? 0 : 1) : -1;
+    else r = dir * (x - y);
+  }
+  return r || texto.compare(a.producto, b.producto);
+}
+
 /**
  * Se consulta en vivo a Loggro (productos + ingredientes). El cálculo vive en
  * informe_precios.py, el mismo de la consola y el CSV.
@@ -96,6 +134,14 @@ function PreciosCostos() {
   const [q, setQ] = useState("");
   const [filtro, setFiltro] = useState<Filtro>("todos");
   const [recarga, setRecarga] = useState(0);
+  const [orden, setOrden] = useState<Orden>({ col: "categoria", asc: true });
+
+  /** Primer clic: texto de la A a la Z, números de mayor a menor. Segundo: al revés. */
+  function ordenarPor(col: Columna) {
+    setOrden((o) =>
+      o.col === col ? { col, asc: !o.asc } : { col, asc: !COLUMNAS.find((c) => c.id === col)?.num }
+    );
+  }
 
   useEffect(() => {
     setCargando(true);
@@ -116,10 +162,14 @@ function PreciosCostos() {
           (filtro === "error" && p.estado === "error")) &&
         (!t || p.producto.toLowerCase().includes(t) || p.categoria.toLowerCase().includes(t))
     );
+    filas.sort((a, b) => comparar(a, b, orden));
+    // Por categoría se agrupa con encabezados; por cualquier otra columna la
+    // lista va plana, para que el orden sea de toda la carta y no de cada grupo.
+    if (orden.col !== "categoria") return { filas: filas.length, lista: [["", filas]] as [string, ProductoPrecio[]][] };
     const m = new Map<string, ProductoPrecio[]>();
     for (const p of filas) m.set(p.categoria, [...(m.get(p.categoria) ?? []), p]);
     return { filas: filas.length, lista: [...m.entries()] };
-  }, [data, q, filtro]);
+  }, [data, q, filtro, orden]);
 
   if (cargando && !data) {
     return <p className="py-16 text-center text-sm text-sand-500">Consultando productos en Loggro…</p>;
@@ -220,21 +270,38 @@ function PreciosCostos() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[680px] text-sm">
+          <table className="w-full min-w-[780px] text-sm">
             <thead>
               <tr className="text-left font-mono text-[10px] uppercase tracking-wider text-sand-500">
-                <th className="px-5 py-2 font-medium">Producto</th>
-                <th className="px-3 py-2 text-right font-medium">Precio</th>
-                <th className="px-3 py-2 text-right font-medium">Costo</th>
-                <th className="px-3 py-2 text-right font-medium">Utilidad</th>
-                <th className="px-3 py-2 text-right font-medium">Margen</th>
-                <th className="px-5 py-2 font-medium">Notas</th>
+                {COLUMNAS.map((c, i) => {
+                  const activa = orden.col === c.id;
+                  return (
+                    <th
+                      key={c.id}
+                      aria-sort={activa ? (orden.asc ? "ascending" : "descending") : "none"}
+                      className={`py-1 font-medium ${i === 0 || i === COLUMNAS.length - 1 ? "px-3" : "px-1"}`}
+                    >
+                      <button
+                        onClick={() => ordenarPor(c.id)}
+                        title={`Ordenar por ${c.titulo.toLowerCase()}`}
+                        className={`inline-flex w-full items-center gap-1 rounded-md px-2 py-1 uppercase tracking-wider transition hover:text-amber focus:outline-none focus-visible:ring-2 focus-visible:ring-amber ${
+                          c.num ? "justify-end" : ""
+                        } ${activa ? "text-amber" : ""}`}
+                      >
+                        {c.titulo}
+                        <span aria-hidden className={activa ? "" : "opacity-30"}>
+                          {activa ? (orden.asc ? "↑" : "↓") : "↕"}
+                        </span>
+                      </button>
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody>
-              {grupos.lista.length === 0 && (
+              {grupos.filas === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-sand-500">
+                  <td colSpan={COLUMNAS.length} className="px-5 py-10 text-center text-sand-500">
                     Ningún producto coincide con la búsqueda.
                   </td>
                 </tr>
@@ -269,15 +336,22 @@ function Grupo({
 }) {
   return (
     <>
-      <tr className="bg-espresso-950/50">
-        <td colSpan={6} className="px-5 pb-1.5 pt-3 font-display text-sm font-semibold text-sand-100">
-          {categoria}
-          <span className="ml-2 font-mono text-[10px] font-normal text-sand-500">{productos.length}</span>
-        </td>
-      </tr>
+      {categoria && (
+        <tr className="bg-espresso-950/50">
+          <td
+            colSpan={COLUMNAS.length}
+            className="px-5 pb-1.5 pt-3 font-display text-sm font-semibold text-sand-100"
+          >
+            {categoria}
+            <span className="ml-2 font-mono text-[10px] font-normal text-sand-500">{productos.length}</span>
+          </td>
+        </tr>
+      )}
       {productos.map((p) => (
         <tr key={p.id} className="border-b border-dashed border-espresso-700 last:border-b-0">
           <td className="px-5 py-2 text-sand-100">{p.producto}</td>
+          {/* En la vista agrupada la categoría ya está en el encabezado del grupo. */}
+          <td className="px-3 py-2 text-xs text-sand-500">{categoria ? "" : p.categoria}</td>
           <td className="px-3 py-2 text-right font-mono tabular-nums text-sand-100">{pesos(p.precio)}</td>
           <td className="px-3 py-2 text-right font-mono tabular-nums text-sand-300">
             {pesos(p.costo)}

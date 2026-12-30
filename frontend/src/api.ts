@@ -246,6 +246,7 @@ export interface GuardadoResult {
 
 // ---- Cartera (créditos de clientes) ----
 export interface CreditoFactura {
+  factura_id: string;
   numero: string;
   fecha: string; // YYYY-MM-DD (vencimiento, o fecha de la factura si no tiene)
   dias: number; // días transcurridos; negativo = plazo aún vigente
@@ -253,6 +254,33 @@ export interface CreditoFactura {
   abonado: number;
   saldo: number;
   cuotas: number;
+}
+
+export interface Abono {
+  cliente: string;
+  documento: string;
+  factura: string;
+  factura_id: string;
+  fecha: string; // ISO (createdOn del pago en Loggro)
+  monto: number;
+  medio: string;
+}
+
+export interface AbonosResult {
+  generado: string;
+  abonos: Abono[];
+}
+
+export interface MedioPago {
+  id: string;
+  nombre: string;
+}
+
+export interface AbonoCliente {
+  factura: string;
+  fecha: string; // ISO (createdOn del pago en Loggro)
+  monto: number;
+  medio: string;
 }
 
 export interface CreditoCliente {
@@ -266,6 +294,7 @@ export interface CreditoCliente {
   dias_mas_vieja: number;
   tramos: Record<string, number>;
   detalle: CreditoFactura[];
+  abonos: AbonoCliente[]; // del último al primero
 }
 
 export interface CarteraResult {
@@ -636,6 +665,23 @@ export const api = {
     const q = qs.toString();
     return fetch(`/api/creditos${q ? `?${q}` : ""}`).then((r) => json<CarteraResult>(r));
   },
+
+  abonos: (limite?: number) => {
+    const qs = new URLSearchParams();
+    if (limite) qs.set("limite", String(limite));
+    const q = qs.toString();
+    return fetch(`/api/creditos/abonos${q ? `?${q}` : ""}`).then((r) => json<AbonosResult>(r));
+  },
+
+  mediosPago: () =>
+    fetch("/api/creditos/medios-pago").then((r) => json<{ medios: MedioPago[] }>(r)),
+
+  abonar: (args: { factura_id: string; medio_pago_id: string; tipo: "total" | "parcial"; valor?: number }) =>
+    fetch("/api/creditos/abonar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(args),
+    }).then((r) => json<{ ok: boolean; resultado: unknown }>(r)),
 
   eliminarGasto: (expenseId: string) =>
     fetch(`/api/gastos/${encodeURIComponent(expenseId)}`, { method: "DELETE" }).then((r) =>

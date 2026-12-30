@@ -62,6 +62,10 @@ def agrupar(facturas: list[dict], hoy: dt.date, catalogo: dict[str, dict]) -> li
     venderla, y hay documentos repetidos entre clientes distintos (cédulas
     tipo "12345") y clientes a los que les cambiaron el nombre después. Por eso
     el nombre se toma del catálogo actual, no de la factura.
+
+    Para que el historial de abonos de cada cliente salga completo, `facturas`
+    debe venir con `incluir_pagados=True`: una cuenta ya saldada no suma a la
+    deuda, pero sus abonos sí deben aparecer en el historial de ese cliente.
     """
     por_cliente: dict[str, dict] = {}
     for inv in facturas:
@@ -76,11 +80,23 @@ def agrupar(facturas: list[dict], hoy: dt.date, catalogo: dict[str, dict]) -> li
             "dias_mas_vieja": 0,
             "tramos": defaultdict(int),
             "detalle": [],
+            "abonos": [],
         })
+
+        for p in (inv.get("paid") or {}).get("paymentMethodValue") or []:
+            valor = p.get("value") or 0
+            if valor <= 0:
+                continue
+            fila["abonos"].append({
+                "factura": inv.get("number", ""),
+                "fecha": p.get("createdOn", ""),
+                "monto": valor,
+                "medio": p.get("paymentMethod", ""),
+            })
 
         saldo = (inv.get("total") or 0) - (inv.get("totalPaid") or 0)
         if saldo <= 0:
-            continue  # factura de crédito ya saldada: no es cartera
+            continue  # factura de crédito ya saldada: no es cartera (pero sus abonos ya quedaron arriba)
 
         dias = (hoy - fecha_de(inv)).days
         fila["facturas"] += 1
@@ -93,6 +109,7 @@ def agrupar(facturas: list[dict], hoy: dt.date, catalogo: dict[str, dict]) -> li
                 fila["tramos"][etiqueta] += saldo
                 break
         fila["detalle"].append({
+            "factura_id": inv.get("_id", ""),
             "numero": inv.get("number", ""),
             "fecha": fecha_de(inv).isoformat(),
             "dias": dias,
@@ -106,7 +123,36 @@ def agrupar(facturas: list[dict], hoy: dt.date, catalogo: dict[str, dict]) -> li
     filas.sort(key=lambda f: f["saldo"], reverse=True)
     for f in filas:
         f["detalle"].sort(key=lambda d: d["fecha"])
+        f["abonos"].sort(key=lambda a: a["fecha"], reverse=True)  # del último al primero
     return filas
+
+
+def ultimos_abonos(facturas: list[dict], catalogo: dict[str, dict], limite: int = 30) -> list[dict]:
+    """Los abonos más recientes de todas las cuentas, pagadas o no.
+
+    Cada entrada con `value > 0` dentro de `paid.paymentMethodValue` de una factura
+    es un abono real, con su propia fecha (ver `LoggroClient.get_credit_invoices`).
+    """
+    abonos: list[dict] = []
+    for inv in facturas:
+        snap = inv.get("client") or {}
+        clave = snap.get("idInternal") or snap.get("document") or nombre_de(snap)
+        cli = catalogo.get(clave) or snap
+        for p in (inv.get("paid") or {}).get("paymentMethodValue") or []:
+            valor = p.get("value") or 0
+            if valor <= 0:
+                continue
+            abonos.append({
+                "cliente": nombre_de(cli),
+                "documento": cli.get("document", "") or "",
+                "factura": inv.get("number", ""),
+                "factura_id": inv.get("_id", ""),
+                "fecha": p.get("createdOn", ""),
+                "monto": valor,
+                "medio": p.get("paymentMethod", ""),
+            })
+    abonos.sort(key=lambda a: a["fecha"], reverse=True)
+    return abonos[:limite]
 
 
 def imprimir(filas: list[dict], detalle: bool) -> None:

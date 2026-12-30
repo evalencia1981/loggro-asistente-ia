@@ -1481,6 +1481,9 @@ def get_creditos(desde: str = "2020-01-01", hasta: Optional[str] = None):
 
     La lógica de agrupación vive en `informe_creditos.py` (mismo cálculo que el
     informe de consola y el CSV) para que las cifras no se puedan desincronizar.
+    Trae también las facturas ya saldadas (`incluir_pagados`) para que el
+    historial de abonos de cada cliente salga completo, no solo el de sus
+    cuentas todavía pendientes.
     """
     hoy = dt.date.today()
     fin = dt.date.fromisoformat(hasta) if hasta else hoy
@@ -1489,6 +1492,7 @@ def get_creditos(desde: str = "2020-01-01", hasta: Optional[str] = None):
         facturas = cli.get_credit_invoices(
             f"{desde}T00:00:00.000Z",
             f"{(fin + dt.timedelta(days=1)).isoformat()}T00:00:00.000Z",
+            incluir_pagados=True,
         )
         crudo = cli._get("/clients")
         catalogo = {c["_id"]: c for c in (crudo.get("data", crudo) if isinstance(crudo, dict) else crudo)}
@@ -1511,6 +1515,78 @@ def get_creditos(desde: str = "2020-01-01", hasta: Optional[str] = None):
         ],
         "detalle": filas,
     }
+
+
+@app.get("/api/creditos/abonos")
+def get_ultimos_abonos(desde: str = "2020-01-01", hasta: Optional[str] = None,
+                       limite: int = Query(30, ge=1, le=200)):
+    """Últimos abonos registrados en Loggro, de todas las cuentas a crédito (pagadas o no)."""
+    hoy = dt.date.today()
+    fin = dt.date.fromisoformat(hasta) if hasta else hoy
+    try:
+        cli = cliente()
+        facturas = cli.get_credit_invoices(
+            f"{desde}T00:00:00.000Z",
+            f"{(fin + dt.timedelta(days=1)).isoformat()}T00:00:00.000Z",
+            incluir_pagados=True,
+        )
+        crudo = cli._get("/clients")
+        catalogo = {c["_id"]: c for c in (crudo.get("data", crudo) if isinstance(crudo, dict) else crudo)}
+    except Exception as e:
+        raise HTTPException(502, f"Error consultando los abonos en Loggro: {e}")
+
+    return {"generado": hoy.isoformat(), "abonos": informe_creditos.ultimos_abonos(facturas, catalogo, limite)}
+
+
+@app.get("/api/creditos/medios-pago")
+def get_medios_pago():
+    """Medios de pago disponibles en Loggro, para el formulario de abono."""
+    try:
+        medios = cliente().get_payment_methods()
+    except Exception as e:
+        raise HTTPException(502, f"Error consultando los medios de pago en Loggro: {e}")
+    return {"medios": [{"id": m.get("_id"), "nombre": m.get("name")} for m in medios if m.get("isActive") is not False]}
+
+
+class AbonoRequest(BaseModel):
+    factura_id: str
+    medio_pago_id: str
+    tipo: str = "total"  # "total" | "parcial"
+    valor: Optional[float] = None
+
+
+@app.post("/api/creditos/abonar")
+def abonar_credito(req: AbonoRequest):
+    """Registra un abono (o el pago total) de una factura a crédito en Loggro.
+
+    Misma ruta que usa la pantalla de Cartera de Loggro: exige una caja abierta,
+    igual que en el POS.
+    """
+    if req.tipo not in ("total", "parcial"):
+        raise HTTPException(400, "El tipo de abono debe ser 'total' o 'parcial'.")
+    if req.tipo == "parcial" and not req.valor:
+        raise HTTPException(400, "Falta el valor a abonar.")
+
+    cli = cliente()
+    try:
+        caja = cli.get_current_cashbox()
+    except Exception as e:
+        raise HTTPException(502, f"Error consultando la caja en Loggro: {e}")
+    if not caja:
+        raise HTTPException(409, "No hay caja abierta en Loggro. Abre una caja en el POS para poder registrar abonos.")
+
+    try:
+        resultado = cli.pay_credit_invoice(
+            invoice_id=req.factura_id,
+            payment_method_id=req.medio_pago_id,
+            cashbox_id=caja["_id"],
+            payment_type="partial" if req.tipo == "parcial" else "total",
+            payment_value=req.valor,
+        )
+    except Exception as e:
+        raise HTTPException(502, f"Error registrando el abono en Loggro: {e}")
+
+    return {"ok": True, "resultado": resultado}
 
 
 # --------------------------------------------------------------------------- #

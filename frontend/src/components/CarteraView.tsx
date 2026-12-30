@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type CarteraResult, type CreditoCliente } from "../api";
+import {
+  api,
+  type Abono,
+  type AbonoCliente,
+  type CarteraResult,
+  type CreditoCliente,
+  type CreditoFactura,
+  type MedioPago,
+} from "../api";
 
 const cop = new Intl.NumberFormat("es-CO", {
   style: "currency",
@@ -44,6 +52,13 @@ const NEGOCIO = "Virus Pub";
 const FACTURAS_EN_MENSAJE = 5;
 
 /**
+ * Cuántos abonos del mismo día se listan antes de resumir el resto. Hay
+ * clientes con decenas de abonos cargados el mismo día (migraciones de deuda
+ * vieja); sin este límite el mensaje se vuelve enorme.
+ */
+const ABONOS_EN_MENSAJE = 6;
+
+/**
  * Número en el formato que espera wa.me: solo dígitos, con indicativo de país.
  * Loggro guarda los celulares colombianos a 10 dígitos (3XX…), sin indicativo.
  * Devuelve "" si lo que hay no alcanza a ser un número marcable.
@@ -57,9 +72,19 @@ function aWhatsapp(telefono: string): string {
 }
 
 /**
- * Mensaje de cobro. Cordial y concreto: saldo, corte y las facturas más
- * antiguas. Se limita el detalle porque hay clientes con más de 100 cuentas
- * abiertas y WhatsApp cortaría el mensaje.
+ * Abonos del día más reciente en que pagó algo. Si ese día hizo varios pagos
+ * (p. ej. 4 abonos distintos), se listan todos, no solo el último.
+ */
+function abonosDelUltimoDia(abonos: AbonoCliente[]): AbonoCliente[] {
+  if (abonos.length === 0) return [];
+  const diaMasReciente = abonos[0].fecha.slice(0, 10);
+  return abonos.filter((a) => a.fecha.slice(0, 10) === diaMasReciente);
+}
+
+/**
+ * Mensaje de cobro. Cordial y concreto: qué abonó por último, qué le falta de
+ * lo más reciente y el total. Se limita el detalle de facturas porque hay
+ * clientes con más de 100 cuentas abiertas y WhatsApp cortaría el mensaje.
  */
 function mensajeCobro(c: CreditoCliente, generado: string): string {
   const vencidas = [...c.detalle].sort((a, b) => b.dias - a.dias);
@@ -72,6 +97,25 @@ function mensajeCobro(c: CreditoCliente, generado: string): string {
   });
   if (resto > 0) lineas.push(`• y ${resto} ${resto === 1 ? "cuenta más" : "cuentas más"}`);
 
+  // Abonos del día más reciente en que pagó (pueden ser varios ese mismo día).
+  const abonosRecientes = abonosDelUltimoDia(c.abonos);
+  const abonosListados = abonosRecientes.slice(0, ABONOS_EN_MENSAJE);
+  const abonosResto = abonosRecientes.length - abonosListados.length;
+  const bloqueAbonos =
+    abonosRecientes.length > 0
+      ? [
+          `Tus últimos abonos (${fechaLarga(abonosRecientes[0].fecha.slice(0, 10))}):`,
+          ...abonosListados.map((a) => `• ${cop.format(a.monto)} — ${a.medio}`),
+          ...(abonosResto > 0
+            ? [`• y ${abonosResto} ${abonosResto === 1 ? "abono más" : "abonos más"} ese día`]
+            : []),
+          "",
+        ]
+      : [];
+
+  // c.detalle viene ordenado de la cuenta más vieja a la más nueva.
+  const ultimaCuenta = c.detalle[c.detalle.length - 1];
+
   const saludo = `¡Hola ${c.cliente.split(" ")[0]}! 👋`;
   const cierre =
     c.dias_mas_vieja < 0
@@ -83,6 +127,8 @@ function mensajeCobro(c: CreditoCliente, generado: string): string {
     "",
     `Te escribimos de ${NEGOCIO} para contarte cómo va tu cuenta, con corte al ${fechaLarga(generado)}:`,
     "",
+    ...bloqueAbonos,
+    `Lo último que debes: ${cop.format(ultimaCuenta.saldo)} — cuenta ${ultimaCuenta.numero} (del ${fechaLarga(ultimaCuenta.fecha)})`,
     `Total pendiente: ${cop.format(c.saldo)} en ${c.facturas} ${c.facturas === 1 ? "cuenta" : "cuentas"}.`,
     "",
     ...lineas,
@@ -120,6 +166,10 @@ export default function CarteraView() {
   const [orden, setOrden] = useState<"saldo" | "mora" | "nombre">("saldo");
   const [abierto, setAbierto] = useState<string | null>(null);
   const [cobro, setCobro] = useState<CreditoCliente | null>(null);
+  const [abonos, setAbonos] = useState<Abono[] | null>(null);
+  const [abonando, setAbonando] = useState<{ cliente: CreditoCliente; factura: CreditoFactura } | null>(
+    null
+  );
 
   const cargar = () => {
     setCargando(true);
@@ -131,7 +181,18 @@ export default function CarteraView() {
       .finally(() => setCargando(false));
   };
 
-  useEffect(cargar, []);
+  const cargarAbonos = () => {
+    // No es crítico para ver la cartera: si falla, la sección simplemente no aparece.
+    api
+      .abonos(15)
+      .then((r) => setAbonos(r.abonos))
+      .catch(() => setAbonos([]));
+  };
+
+  useEffect(() => {
+    cargar();
+    cargarAbonos();
+  }, []);
 
   const clientes = useMemo(() => {
     if (!data) return [];
@@ -250,6 +311,33 @@ export default function CarteraView() {
         </div>
       </section>
 
+      {/* ---------- Últimos abonos ---------- */}
+      {abonos && abonos.length > 0 && (
+        <section className="animate-rise rounded-2xl border border-espresso-700 bg-espresso-900/50 p-5 shadow-panel sm:p-6">
+          <p className="font-mono text-[11px] uppercase tracking-[0.3em] text-amber">
+            Últimos abonos
+          </p>
+          <ul className="mt-3 divide-y divide-dashed divide-espresso-700/70">
+            {abonos.map((a, i) => (
+              <li
+                key={`${a.factura_id}-${a.fecha}-${i}`}
+                className="flex items-center justify-between gap-3 py-2.5 text-sm"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-semibold text-sand-100">{a.cliente}</p>
+                  <p className="truncate font-mono text-[11px] text-sand-500">
+                    {a.factura} · {a.medio} · {fechaLarga(a.fecha.slice(0, 10))}
+                  </p>
+                </div>
+                <span className="shrink-0 font-mono text-sm tabular-nums text-amber">
+                  {cop.format(a.monto)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {/* ---------- Filtros ---------- */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="relative sm:max-w-xs sm:flex-1">
@@ -306,6 +394,7 @@ export default function CarteraView() {
                 )
               }
               onCobrar={() => setCobro(c)}
+              onAbonar={(f) => setAbonando({ cliente: c, factura: f })}
             />
           ))}
         </ul>
@@ -317,6 +406,18 @@ export default function CarteraView() {
 
       {cobro && (
         <ModalCobro cliente={cobro} generado={data.generado} onCerrar={() => setCobro(null)} />
+      )}
+
+      {abonando && (
+        <ModalAbonar
+          cliente={abonando.cliente}
+          factura={abonando.factura}
+          onCerrar={() => setAbonando(null)}
+          onExito={() => {
+            cargar();
+            cargarAbonos();
+          }}
+        />
       )}
     </div>
   );
@@ -447,6 +548,174 @@ function ModalCobro({
   );
 }
 
+/**
+ * Registra un abono (o el pago total) de una factura contra Loggro de verdad:
+ * usa la misma ruta que su propia pantalla de Cartera, así que exige que haya
+ * una caja abierta en el POS — si no la hay, el backend lo dice claro.
+ */
+function ModalAbonar({
+  cliente: c,
+  factura: f,
+  onCerrar,
+  onExito,
+}: {
+  cliente: CreditoCliente;
+  factura: CreditoFactura;
+  onCerrar: () => void;
+  onExito: () => void;
+}) {
+  const [medios, setMedios] = useState<MedioPago[]>([]);
+  const [medioId, setMedioId] = useState("");
+  const [tipo, setTipo] = useState<"total" | "parcial">("total");
+  const [valorTexto, setValorTexto] = useState("");
+  const [enviando, setEnviando] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .mediosPago()
+      .then((r) => {
+        setMedios(r.medios);
+        if (r.medios[0]) setMedioId(r.medios[0].id);
+      })
+      .catch((e) => setError(String(e)));
+  }, []);
+
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && onCerrar();
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [onCerrar]);
+
+  const valor = Number(valorTexto.replace(/\D/g, "")) || 0;
+  const valorValido = tipo === "total" || (valor > 0 && valor <= f.saldo);
+  const puedeEnviar = Boolean(medioId) && valorValido && !enviando;
+
+  const enviar = () => {
+    if (!puedeEnviar) return;
+    setEnviando(true);
+    setError(null);
+    api
+      .abonar({
+        factura_id: f.factura_id,
+        medio_pago_id: medioId,
+        tipo,
+        valor: tipo === "parcial" ? valor : undefined,
+      })
+      .then(() => onExito())
+      .catch((e) => setError(String(e)))
+      .finally(() => setEnviando(false));
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-espresso-950/80 p-4 backdrop-blur-sm sm:items-center"
+      onClick={onCerrar}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Abonar a la factura ${f.numero} de ${c.cliente}`}
+    >
+      <div
+        className="animate-rise w-full max-w-md rounded-2xl border border-espresso-700 bg-espresso-900 p-6 shadow-panel"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="font-mono text-[11px] uppercase tracking-[0.3em] text-amber">Abonar</p>
+            <h3 className="mt-2 font-display text-xl font-bold text-sand-50">
+              {c.cliente} · {f.numero}
+            </h3>
+            <p className="mt-1 text-xs text-sand-500">Saldo pendiente: {cop.format(f.saldo)}</p>
+          </div>
+          <button
+            onClick={onCerrar}
+            aria-label="Cerrar"
+            className="shrink-0 rounded-lg p-1.5 text-sand-500 transition hover:bg-espresso-850 hover:text-sand-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber"
+          >
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div className="mt-5 inline-flex w-full rounded-xl border border-espresso-600 bg-espresso-950/50 p-1 text-xs">
+          {(["total", "parcial"] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => setTipo(t)}
+              className={`flex-1 rounded-lg px-3.5 py-1.5 font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-amber ${
+                tipo === t ? "bg-amber text-espresso-950" : "text-sand-400 hover:text-amber"
+              }`}
+            >
+              {t === "total" ? `Pagar todo (${cop.format(f.saldo)})` : "Abono parcial"}
+            </button>
+          ))}
+        </div>
+
+        {tipo === "parcial" && (
+          <label className="mt-4 block">
+            <span className="font-mono text-[11px] uppercase tracking-wider text-sand-500">
+              Valor a abonar
+            </span>
+            <input
+              value={valorTexto}
+              onChange={(e) => setValorTexto(e.target.value)}
+              inputMode="numeric"
+              placeholder="0"
+              className="mt-1.5 w-full rounded-xl border border-espresso-600 bg-espresso-950/70 px-3 py-2.5 text-sm text-sand-50 outline-none transition placeholder:text-sand-500/60 focus:border-amber focus:shadow-glow"
+            />
+            {valor > f.saldo && (
+              <span className="mt-1.5 block text-[11px] text-pending">
+                No puede ser mayor al saldo ({cop.format(f.saldo)}).
+              </span>
+            )}
+          </label>
+        )}
+
+        <label className="mt-4 block">
+          <span className="font-mono text-[11px] uppercase tracking-wider text-sand-500">
+            Medio de pago
+          </span>
+          <select
+            value={medioId}
+            onChange={(e) => setMedioId(e.target.value)}
+            className="mt-1.5 w-full rounded-xl border border-espresso-600 bg-espresso-950/70 px-3 py-2.5 text-sm text-sand-50 outline-none transition focus:border-amber focus:shadow-glow"
+          >
+            {medios.length === 0 && <option value="">Cargando…</option>}
+            {medios.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.nombre}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {error && (
+          <p className="mt-3 rounded-lg border border-pending/40 bg-pending/10 px-3 py-2 text-[11px] text-pending">
+            {error}
+          </p>
+        )}
+
+        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <button
+            onClick={onCerrar}
+            className="rounded-xl border border-espresso-600 px-4 py-2.5 text-sm font-semibold text-sand-400 transition hover:border-sand-500 hover:text-sand-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber"
+          >
+            Cancelar
+          </button>
+          <button
+            onClick={enviar}
+            disabled={!puedeEnviar}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber px-4 py-2.5 text-sm font-bold text-espresso-950 transition hover:brightness-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {enviando ? "Registrando…" : "Registrar abono"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function IconoWhatsapp({ className = "h-4 w-4" }: { className?: string }) {
   return (
     <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -462,6 +731,7 @@ function FilaCliente({
   abierto,
   onToggle,
   onCobrar,
+  onAbonar,
 }: {
   cliente: CreditoCliente;
   indice: number;
@@ -469,6 +739,7 @@ function FilaCliente({
   abierto: boolean;
   onToggle: () => void;
   onCobrar: () => void;
+  onAbonar: (factura: CreditoFactura) => void;
 }) {
   const est = estado(c.dias_mas_vieja);
   return (
@@ -532,18 +803,19 @@ function FilaCliente({
 
       {abierto && (
         <div className="animate-fade border-t border-dashed border-espresso-700 bg-espresso-950/40 px-5 py-4">
-          <div className="flex justify-between gap-4 text-[11px] text-sand-500 sm:grid sm:grid-cols-[7rem_1fr_auto_auto_auto] sm:gap-x-4">
+          <div className="flex justify-between gap-4 text-[11px] text-sand-500 sm:grid sm:grid-cols-[7rem_1fr_auto_auto_auto_auto] sm:gap-x-4">
             <span className="font-mono uppercase tracking-wider">Factura</span>
             <span className="hidden font-mono uppercase tracking-wider sm:block">Vence</span>
             <span className="hidden text-right font-mono uppercase tracking-wider sm:block">Total</span>
             <span className="hidden text-right font-mono uppercase tracking-wider sm:block">Abonado</span>
             <span className="text-right font-mono uppercase tracking-wider">Saldo</span>
+            <span className="hidden sm:block" />
           </div>
           <ul className="mt-2 divide-y divide-dashed divide-espresso-700/70">
             {c.detalle.map((f) => (
               <li
                 key={f.numero}
-                className="flex items-baseline justify-between gap-3 py-2 text-sm sm:grid sm:grid-cols-[7rem_1fr_auto_auto_auto] sm:items-center sm:gap-x-4"
+                className="flex items-center justify-between gap-3 py-2 text-sm sm:grid sm:grid-cols-[7rem_1fr_auto_auto_auto_auto] sm:items-center sm:gap-x-4"
               >
                 <span className="font-mono text-sand-200">{f.numero}</span>
                 <span className="text-[11px] text-sand-500 sm:text-xs">
@@ -561,6 +833,12 @@ function FilaCliente({
                 <span className="text-right font-mono text-sm tabular-nums text-sand-100">
                   {cop.format(f.saldo)}
                 </span>
+                <button
+                  onClick={() => onAbonar(f)}
+                  className="shrink-0 justify-self-end rounded-lg border border-espresso-600 px-2.5 py-1 text-[11px] font-semibold text-amber transition hover:border-amber hover:bg-amber/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber"
+                >
+                  Abonar
+                </button>
               </li>
             ))}
           </ul>
@@ -572,6 +850,31 @@ function FilaCliente({
               {cop.format(c.saldo)}
             </span>
           </div>
+
+          {/* Abonos de este cliente, del más reciente al más viejo (incluye los
+              de cuentas que ya quedaron saldadas). */}
+          {c.abonos.length > 0 && (
+            <div className="mt-4 border-t border-dashed border-espresso-700 pt-3">
+              <p className="font-mono text-[11px] uppercase tracking-wider text-sand-500">
+                Abonos de {c.cliente}
+              </p>
+              <ul className="mt-2 divide-y divide-dashed divide-espresso-700/70">
+                {c.abonos.map((a, i) => (
+                  <li
+                    key={`${a.factura}-${a.fecha}-${i}`}
+                    className="flex items-center justify-between gap-3 py-1.5 text-sm"
+                  >
+                    <span className="min-w-0 truncate text-[11px] text-sand-500">
+                      {a.factura} · {a.medio} · {fechaLarga(a.fecha.slice(0, 10))}
+                    </span>
+                    <span className="shrink-0 font-mono text-xs tabular-nums text-sand-200">
+                      {cop.format(a.monto)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
     </li>
